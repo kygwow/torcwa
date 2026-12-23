@@ -183,7 +183,7 @@ class rcwa:
                 unit normal field, for curved or slanted walls of lossless layers (real, positive eps);
                 it needs ``normal``.
             - normal: (N_x, N_y) real grids shaped like eps, used only by 'normal_vector'. Unit length
-                at every material interface; the sign does not matter. Smooth away from interfaces.
+                at every sample (any direction away from the walls); the sign does not matter.
         '''
 
         if factorization not in ('laurent','li_x','li_y','li_xy','normal_vector'):
@@ -200,7 +200,13 @@ class rcwa:
 
         eps_t = None
         if factorization != 'laurent' and not is_eps_homogenous:
-            eps_t = self._tangential_eps(eps,factorization,normal)
+            try:
+                eps_t = self._tangential_eps(eps,factorization,normal)
+            except Exception:
+                # A refused layer must not stay in the per-layer lists.
+                self.eps_conv.pop()
+                self.mu_conv.pop()
+                raise
 
         self.layer_N += 1
         self.thickness.append(thickness)
@@ -1280,7 +1286,9 @@ class rcwa:
         if factorization == 'li_xy':
             return self._li_crossed_conv(eps,0), None, None, self._li_crossed_conv(eps,1)
         # The symmetrized product below keeps lossless power but can create power in an absorbing or metallic layer.
-        if bool(torch.any(torch.imag(eps) != 0)) or bool(torch.any(torch.real(eps) <= 0)):
+        if bool(torch.all(eps == eps[0,0])):
+            return laurent, None, None, laurent
+        if (eps.is_complex() and bool(torch.any(torch.imag(eps) != 0))) or bool(torch.any(torch.real(eps) <= 0)):
             raise ValueError("factorization='normal_vector' supports lossless layers only (real, positive eps); "
                              "use 'li_xy' or 'laurent' for absorbing or metallic layers")
         nx, ny = (torch.as_tensor(n,device=self._device) for n in normal)

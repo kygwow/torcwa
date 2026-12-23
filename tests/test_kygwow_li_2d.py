@@ -34,8 +34,9 @@ def _disk(eps_fill=EPS_REAL):
     return eps, (torch.cos(angle), torch.sin(angle))
 
 
-def _solve(eps, order, theta_deg=30.0, azimuth_deg=30.0, factorization="laurent", substrate=EPS_SI, normal=None, thickness=100e-9):
-    sim = torcwa.rcwa(freq=1 / WAVELENGTH, order=order, L=[PERIOD, PERIOD], dtype=torch.complex128, device=torch.device("cpu"))
+def _solve(eps, order, theta_deg=30.0, azimuth_deg=30.0, factorization="laurent", substrate=EPS_SI, normal=None, thickness=100e-9,
+           dtype=torch.complex128):
+    sim = torcwa.rcwa(freq=1 / WAVELENGTH, order=order, L=[PERIOD, PERIOD], dtype=dtype, device=torch.device("cpu"))
     sim.add_input_layer(eps=1.0)
     sim.add_output_layer(eps=substrate)
     sim.set_incident_angle(math.radians(theta_deg), math.radians(azimuth_deg))
@@ -157,3 +158,34 @@ def test_normal_argument_is_checked():
             _solve(eps, [2, 2], factorization="normal_vector", normal=bad)
     with pytest.raises(ValueError, match="real"):
         _solve(eps, [2, 2], factorization="normal_vector", normal=(normal[0] + 0j, normal[1]))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_normal_vector_takes_a_real_grid(dtype):
+    eps, normal = _disk()
+    single = dtype == torch.float32
+    a = _r00(_solve(eps.real.to(dtype), [2, 2], factorization="normal_vector", normal=normal,
+                    dtype=torch.complex64 if single else torch.complex128))
+    b = _r00(_solve(eps, [2, 2], factorization="normal_vector", normal=normal))
+    assert torch.max(torch.abs(a - b)) < (1e-4 if single else 1e-12)
+
+
+@pytest.mark.parametrize("factorization", ["li_x", "normal_vector"])
+def test_a_refused_layer_leaves_no_trace(factorization):
+    metal, normal = _disk(eps_fill=-6 + 0.1j)
+    sim = torcwa.rcwa(freq=1 / WAVELENGTH, order=[2, 2], L=[PERIOD, PERIOD], dtype=torch.complex128, device=torch.device("cpu"))
+    sim.add_input_layer(eps=1.0)
+    sim.set_incident_angle(0.3, 0.2)
+    with pytest.raises(ValueError):
+        sim.add_layer(1e-7, eps=metal, factorization=factorization, normal=normal if factorization == "normal_vector" else None)
+    assert (sim.layer_N, len(sim.eps_conv), len(sim.mu_conv), len(sim.thickness)) == (0, 0, 0, 0)
+    good = _disk()[0]
+    sim.add_layer(1e-7, eps=good, factorization="li_xy")
+    assert torch.equal(sim.eps_conv[0], sim._material_conv(good))
+
+
+def test_normal_vector_on_a_uniform_absorbing_grid_equals_the_film():
+    eps = torch.full((32, 32), 4 + 0.8j, dtype=torch.complex128)
+    normal = (torch.ones(32, 32), torch.zeros(32, 32))
+    a = _r00(_solve(eps, [1, 1], factorization="normal_vector", normal=normal))
+    assert torch.max(torch.abs(a - _r00(_solve(4 + 0.8j, [1, 1])))) < 1e-12
