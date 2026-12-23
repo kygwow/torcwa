@@ -1,0 +1,133 @@
+"""kygwow fork: Li factorization for 2-D patterns (factorization='li_xy' and 'normal_vector')."""
+
+import math
+
+import pytest
+import torch
+
+import torcwa
+
+WAVELENGTH = 470e-9
+PERIOD = 500e-9
+EPS_SI = (4.6 + 0.1j) ** 2
+CODES = ["pp", "sp", "ps", "ss"]
+N = 256
+
+
+def _grid(n=N):
+    c = (torch.arange(n, dtype=torch.float64) - n // 2) / n
+    return torch.meshgrid(c, c, indexing="ij")
+
+
+def _square(eps_fill=EPS_SI, half_x=64, half_y=64):
+    x, y = _grid()
+    inside = (torch.abs(x) * N <= half_x) & (torch.abs(y) * N <= half_y)
+    return torch.where(inside, torch.tensor(eps_fill, dtype=torch.complex128), torch.tensor(1.0 + 0j, dtype=torch.complex128))
+
+
+def _disk(eps_fill=EPS_SI):
+    x, y = _grid()
+    r = torch.sqrt(x ** 2 + y ** 2)
+    eps = torch.where(r < 0.25, torch.tensor(eps_fill, dtype=torch.complex128), torch.tensor(1.0 + 0j, dtype=torch.complex128))
+    r = torch.where(r == 0, torch.ones_like(r), r)
+    return eps, (x / r, y / r)
+
+
+def _solve(eps, order, theta_deg=30.0, azimuth_deg=30.0, factorization="laurent", substrate=EPS_SI, normal=None, thickness=100e-9):
+    sim = torcwa.rcwa(freq=1 / WAVELENGTH, order=order, L=[PERIOD, PERIOD], dtype=torch.complex128, device=torch.device("cpu"))
+    sim.add_input_layer(eps=1.0)
+    sim.add_output_layer(eps=substrate)
+    sim.set_incident_angle(math.radians(theta_deg), math.radians(azimuth_deg))
+    sim.add_layer(thickness, eps=eps, factorization=factorization, normal=normal)
+    sim.solve_global_smatrix()
+    return sim
+
+
+def _r00(sim):
+    return torch.stack([sim.S_parameters([[0, 0]], port="reflection", polarization=c, power_norm=False)[0] for c in CODES])
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_li_xy_reduces_to_li_on_lines(axis):
+    # Lines sampled along both axes, conical incidence, orders kept along both axes.
+    eps = _square(half_y=N) if axis == "x" else _square(half_x=N)
+    a = _r00(_solve(eps, [4, 3], factorization="li_" + axis))
+    b = _r00(_solve(eps, [4, 3], factorization="li_xy"))
+    assert torch.max(torch.abs(a - b)) < 1e-10
+
+
+def test_normal_vector_reduces_to_li_on_lines():
+    eps = _square(half_y=N)
+    one, zero = torch.ones(N, N), torch.zeros(N, N)
+    a = _r00(_solve(eps, [6, 1], factorization="li_x"))
+    b = _r00(_solve(eps, [6, 1], factorization="normal_vector", normal=(one, zero)))
+    assert torch.max(torch.abs(a - b)) < 1e-10
+
+
+def test_li_xy_follows_a_quarter_turn():
+    # Rectangle with unequal sides and unequal orders: catches x/y index mistakes.
+    a = _r00(_solve(_square(half_x=40, half_y=70), [5, 3], 30.0, 20.0, "li_xy"))
+    b = _r00(_solve(_square(half_x=70, half_y=40), [3, 5], 30.0, 110.0, "li_xy"))
+    assert torch.max(torch.abs(a - b)) < 1e-10
+
+
+def test_li_xy_converges_faster_on_a_square():
+    eps = _square()
+    ref = _r00(_solve(eps, [10, 10], factorization="li_xy"))
+    li = torch.max(torch.abs(_r00(_solve(eps, [6, 6], factorization="li_xy")) - ref))
+    laurent = torch.max(torch.abs(_r00(_solve(eps, [6, 6])) - ref))
+    assert li < laurent / 5
+
+
+def test_normal_vector_converges_faster_on_a_disk():
+    eps, normal = _disk()
+    ref = _r00(_solve(eps, [10, 10], factorization="normal_vector", normal=normal))
+    nv = torch.max(torch.abs(_r00(_solve(eps, [6, 6], factorization="normal_vector", normal=normal)) - ref))
+    laurent = torch.max(torch.abs(_r00(_solve(eps, [6, 6])) - ref))
+    assert nv < laurent / 5
+
+
+@pytest.mark.parametrize("factorization", ["li_xy", "normal_vector"])
+def test_lossless_power_is_conserved(factorization):
+    eps, normal = _disk(eps_fill=2.25 ** 2 + 0j)
+    normal = normal if factorization == "normal_vector" else None
+    m = 4
+    sim = _solve(eps, [m, m], factorization=factorization, substrate=1.5 ** 2 + 0j, normal=normal)
+    orders = [[i, j] for i in range(-m, m + 1) for j in range(-m, m + 1)]
+    for inc in "ps":
+        total = sum(float(torch.sum(torch.abs(torch.nan_to_num(
+            sim.S_parameters(orders, port=port, polarization=out + inc, power_norm=True))) ** 2))
+            for port in ("reflection", "transmission") for out in "ps")
+        assert abs(total - 1.0) < 1e-8
+
+
+def test_normal_sign_does_not_matter():
+    eps, (nx, ny) = _disk()
+    a = _r00(_solve(eps, [4, 4], factorization="normal_vector", normal=(nx, ny)))
+    b = _r00(_solve(eps, [4, 4], factorization="normal_vector", normal=(-nx, -ny)))
+    assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("factorization", ["li_xy", "normal_vector"])
+def test_gradient_matches_finite_difference(factorization):
+    normal = _disk()[1] if factorization == "normal_vector" else None
+    mask = (_disk(eps_fill=2.0)[0].real > 1.5).to(torch.complex128)
+
+    def value(n):
+        eps = 1.0 + mask * ((n + 0.1j) ** 2 - 1.0)
+        return torch.abs(_r00(_solve(eps, [3, 3], factorization=factorization, normal=normal))[0]) ** 2
+
+    n = torch.tensor(4.6, dtype=torch.float64, requires_grad=True)
+    grad, = torch.autograd.grad(value(n), n)
+    fd = (value(4.6 + 1e-6) - value(4.6 - 1e-6)) / 2e-6
+    assert abs(grad - fd) < 1e-5 * abs(fd)
+
+
+def test_normal_argument_is_checked():
+    eps, normal = _disk()
+    with pytest.raises(ValueError, match="normal"):
+        _solve(eps, [2, 2], factorization="normal_vector")
+    with pytest.raises(ValueError, match="normal"):
+        _solve(eps, [2, 2], factorization="li_xy", normal=normal)
+    with pytest.raises(ValueError, match="shape"):
+        _solve(eps, [2, 2], factorization="normal_vector", normal=(normal[0][:-1], normal[1][:-1]))

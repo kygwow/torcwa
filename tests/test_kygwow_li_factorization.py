@@ -134,7 +134,7 @@ def test_gradient_matches_finite_difference(factorization):
 def test_two_dimensional_pattern_is_rejected():
     eps = _eps_lines("x") * 0 + 1.0
     eps[:64, :64] = EPS_SI
-    with pytest.raises(ValueError, match="normal-vector"):
+    with pytest.raises(ValueError, match="normal_vector"):
         _solve(eps, [5, 5], 0.0, 0.0, factorization="li_x")
 
 
