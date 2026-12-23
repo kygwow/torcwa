@@ -180,7 +180,8 @@ class rcwa:
                 'li_xy' is Li's 1997 rule for walls parallel to x or y (rectangles, coated rectangles):
                 inverse rule across the walls, then Laurent's rule along them, for E_x and E_y each.
                 'normal_vector' applies the inverse rule to the E component along a given in-plane
-                unit normal field, for curved or slanted walls; it needs ``normal``.
+                unit normal field, for curved or slanted walls of lossless layers (real, positive eps);
+                it needs ``normal``.
             - normal: (N_x, N_y) real grids shaped like eps, used only by 'normal_vector'. Unit length
                 at every material interface; the sign does not matter. Smooth away from interfaces.
         '''
@@ -1278,9 +1279,18 @@ class rcwa:
             raise ValueError('Li factorization needs a 2-D eps grid [nx, ny]')
         if factorization == 'li_xy':
             return self._li_crossed_conv(eps,0), None, None, self._li_crossed_conv(eps,1)
-        nx, ny = (torch.as_tensor(n,device=self._device).to(torch.real(eps).dtype) for n in normal)
+        # The symmetrized product below keeps lossless power but can create power in an absorbing or metallic layer.
+        if bool(torch.any(torch.imag(eps) != 0)) or bool(torch.any(torch.real(eps) <= 0)):
+            raise ValueError("factorization='normal_vector' supports lossless layers only (real, positive eps); "
+                             "use 'li_xy' or 'laurent' for absorbing or metallic layers")
+        nx, ny = (torch.as_tensor(n,device=self._device) for n in normal)
+        if nx.is_complex() or ny.is_complex():
+            raise ValueError('normal components must be real')
+        nx, ny = (n.to(torch.real(eps).dtype) for n in (nx,ny))
         if nx.shape != eps.shape or ny.shape != eps.shape:
             raise ValueError('normal components must have the shape of eps')
+        if not bool(torch.all(torch.abs(nx**2+ny**2-1) < 1e-3)):
+            raise ValueError('normal must have unit length at every grid sample (any direction away from the walls)')
         delta = laurent - torch.linalg.inv(self._material_conv(1.0/eps))
         pxx, pxy, pyy = (self._material_conv((a*b).to(self._dtype)) for a,b in ((nx,nx),(nx,ny),(ny,ny)))
         # Symmetrized product: keeps eps_t Hermitian for lossless media, so power is conserved at any order.

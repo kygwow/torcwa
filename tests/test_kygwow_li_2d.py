@@ -10,6 +10,7 @@ import torcwa
 WAVELENGTH = 470e-9
 PERIOD = 500e-9
 EPS_SI = (4.6 + 0.1j) ** 2
+EPS_REAL = 4.6 ** 2 + 0j  # normal_vector takes lossless layers only
 CODES = ["pp", "sp", "ps", "ss"]
 N = 256
 
@@ -25,12 +26,12 @@ def _square(eps_fill=EPS_SI, half_x=64, half_y=64):
     return torch.where(inside, torch.tensor(eps_fill, dtype=torch.complex128), torch.tensor(1.0 + 0j, dtype=torch.complex128))
 
 
-def _disk(eps_fill=EPS_SI):
+def _disk(eps_fill=EPS_REAL):
     x, y = _grid()
     r = torch.sqrt(x ** 2 + y ** 2)
     eps = torch.where(r < 0.25, torch.tensor(eps_fill, dtype=torch.complex128), torch.tensor(1.0 + 0j, dtype=torch.complex128))
-    r = torch.where(r == 0, torch.ones_like(r), r)
-    return eps, (x / r, y / r)
+    angle = torch.atan2(y, x)
+    return eps, (torch.cos(angle), torch.sin(angle))
 
 
 def _solve(eps, order, theta_deg=30.0, azimuth_deg=30.0, factorization="laurent", substrate=EPS_SI, normal=None, thickness=100e-9):
@@ -57,7 +58,7 @@ def test_li_xy_reduces_to_li_on_lines(axis):
 
 
 def test_normal_vector_reduces_to_li_on_lines():
-    eps = _square(half_y=N)
+    eps = _square(EPS_REAL, half_y=N)
     one, zero = torch.ones(N, N), torch.zeros(N, N)
     a = _r00(_solve(eps, [6, 1], factorization="li_x"))
     b = _r00(_solve(eps, [6, 1], factorization="normal_vector", normal=(one, zero)))
@@ -95,10 +96,29 @@ def test_lossless_power_is_conserved(factorization):
     sim = _solve(eps, [m, m], factorization=factorization, substrate=1.5 ** 2 + 0j, normal=normal)
     orders = [[i, j] for i in range(-m, m + 1) for j in range(-m, m + 1)]
     for inc in "ps":
-        total = sum(float(torch.sum(torch.abs(torch.nan_to_num(
-            sim.S_parameters(orders, port=port, polarization=out + inc, power_norm=True))) ** 2))
-            for port in ("reflection", "transmission") for out in "ps")
-        assert abs(total - 1.0) < 1e-8
+        assert abs(_power(sim, orders, inc) - 1.0) < 1e-8
+
+
+def _power(sim, orders, inc):
+    total = 0.0
+    for port in ("reflection", "transmission"):
+        for out in "ps":
+            amplitude = sim.S_parameters(orders, port=port, polarization=out + inc, power_norm=True)
+            assert torch.isfinite(amplitude[orders.index([0, 0])])
+            total += float(torch.sum(torch.abs(torch.nan_to_num(amplitude)) ** 2))
+    return total
+
+
+def test_absorbing_and_metallic_layers():
+    # The symmetrized normal-vector rule gave R + T of 1.0 to 2.3 on this passive metal disk; li_xy stays passive.
+    eps, normal = _disk(eps_fill=-6 + 0.1j)
+    for m in (3, 5):
+        orders = [[i, j] for i in range(-m, m + 1) for j in range(-m, m + 1)]
+        sim = _solve(eps, [m, m], 21.8, 24.1, "li_xy", substrate=2.25 + 0j)
+        assert all(0.0 < _power(sim, orders, inc) < 1.0 for inc in "ps")
+    for bad in (-6 + 0.1j, -6 + 0j, 4 + 0.8j):
+        with pytest.raises(ValueError, match="lossless"):
+            _solve(_disk(eps_fill=bad)[0], [2, 2], factorization="normal_vector", normal=normal)
 
 
 def test_normal_sign_does_not_matter():
@@ -114,7 +134,7 @@ def test_gradient_matches_finite_difference(factorization):
     mask = (_disk(eps_fill=2.0)[0].real > 1.5).to(torch.complex128)
 
     def value(n):
-        eps = 1.0 + mask * ((n + 0.1j) ** 2 - 1.0)
+        eps = 1.0 + mask * ((n + (0.0 if normal else 0.1j)) ** 2 - 1.0)
         return torch.abs(_r00(_solve(eps, [3, 3], factorization=factorization, normal=normal))[0]) ** 2
 
     n = torch.tensor(4.6, dtype=torch.float64, requires_grad=True)
@@ -131,3 +151,9 @@ def test_normal_argument_is_checked():
         _solve(eps, [2, 2], factorization="li_xy", normal=normal)
     with pytest.raises(ValueError, match="shape"):
         _solve(eps, [2, 2], factorization="normal_vector", normal=(normal[0][:-1], normal[1][:-1]))
+    zero = torch.zeros_like(normal[0])
+    for bad in ((zero, zero), (2 * normal[0], 2 * normal[1]), (normal[0] * math.nan, normal[1])):
+        with pytest.raises(ValueError, match="unit length"):
+            _solve(eps, [2, 2], factorization="normal_vector", normal=bad)
+    with pytest.raises(ValueError, match="real"):
+        _solve(eps, [2, 2], factorization="normal_vector", normal=(normal[0] + 0j, normal[1]))
