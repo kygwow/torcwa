@@ -184,6 +184,7 @@ class rcwa:
                 it needs ``normal``.
             - normal: (N_x, N_y) real grids shaped like eps, used only by 'normal_vector'. Unit length
                 at every sample (any direction away from the walls); the sign does not matter.
+                Not used when eps is a scalar.
         '''
 
         if factorization not in ('laurent','li_x','li_y','li_xy','normal_vector'):
@@ -195,28 +196,31 @@ class rcwa:
         is_eps_homogenous = (type(eps) == float) or (type(eps) == complex) or (eps.dim() == 0) or ((eps.dim() == 1) and eps.shape[0] == 1)
         is_mu_homogenous = (type(mu) == float) or (type(mu) == complex) or (mu.dim() == 0) or ((mu.dim() == 1) and mu.shape[0] == 1)
         
-        self.eps_conv.append(eps*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_eps_homogenous else self._material_conv(eps))
-        self.mu_conv.append(mu*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_mu_homogenous else self._material_conv(mu))
+        # A layer that fails for any reason must leave no trace in the per-layer lists (kygwow patch).
+        lengths = {name: len(value) for name, value in vars(self).items() if isinstance(value,list)}
+        layer_N = self.layer_N
+        try:
+            self.eps_conv.append(eps*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_eps_homogenous else self._material_conv(eps))
+            self.mu_conv.append(mu*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_mu_homogenous else self._material_conv(mu))
 
-        eps_t = None
-        if factorization != 'laurent' and not is_eps_homogenous:
-            try:
+            eps_t = None
+            if factorization != 'laurent' and not is_eps_homogenous:
                 eps_t = self._tangential_eps(eps,factorization,normal)
-            except Exception:
-                # A refused layer must not stay in the per-layer lists.
-                self.eps_conv.pop()
-                self.mu_conv.pop()
-                raise
 
-        self.layer_N += 1
-        self.thickness.append(thickness)
+            self.layer_N += 1
+            self.thickness.append(thickness)
 
-        if is_eps_homogenous and is_mu_homogenous:
-            self._eigen_decomposition_homogenous(eps,mu)
-        else:
-            self._eigen_decomposition(eps_t)
+            if is_eps_homogenous and is_mu_homogenous:
+                self._eigen_decomposition_homogenous(eps,mu)
+            else:
+                self._eigen_decomposition(eps_t)
 
-        self._solve_layer_smatrix()
+            self._solve_layer_smatrix()
+        except Exception:
+            for name, length in lengths.items():
+                del getattr(self,name)[length:]
+            self.layer_N = layer_N
+            raise
 
     # Solve simulation
     def solve_global_smatrix(self):
@@ -1285,12 +1289,6 @@ class rcwa:
             raise ValueError('Li factorization needs a 2-D eps grid [nx, ny]')
         if factorization == 'li_xy':
             return self._li_crossed_conv(eps,0), None, None, self._li_crossed_conv(eps,1)
-        # The symmetrized product below keeps lossless power but can create power in an absorbing or metallic layer.
-        if bool(torch.all(eps == eps[0,0])):
-            return laurent, None, None, laurent
-        if (eps.is_complex() and bool(torch.any(torch.imag(eps) != 0))) or bool(torch.any(torch.real(eps) <= 0)):
-            raise ValueError("factorization='normal_vector' supports lossless layers only (real, positive eps); "
-                             "use 'li_xy' or 'laurent' for absorbing or metallic layers")
         nx, ny = (torch.as_tensor(n,device=self._device) for n in normal)
         if nx.is_complex() or ny.is_complex():
             raise ValueError('normal components must be real')
@@ -1299,6 +1297,12 @@ class rcwa:
             raise ValueError('normal components must have the shape of eps')
         if not bool(torch.all(torch.abs(nx**2+ny**2-1) < 1e-3)):
             raise ValueError('normal must have unit length at every grid sample (any direction away from the walls)')
+        if bool(torch.all(eps == eps[0,0])):
+            return laurent, None, None, laurent
+        # The symmetrized product below keeps lossless power but can create power in an absorbing or metallic layer.
+        if (eps.is_complex() and bool(torch.any(torch.imag(eps) != 0))) or bool(torch.any(torch.real(eps) <= 0)):
+            raise ValueError("factorization='normal_vector' supports lossless layers only (real, positive eps); "
+                             "use 'li_xy' or 'laurent' for absorbing or metallic layers")
         delta = laurent - torch.linalg.inv(self._material_conv(1.0/eps))
         pxx, pxy, pyy = (self._material_conv((a*b).to(self._dtype)) for a,b in ((nx,nx),(nx,ny),(ny,ny)))
         # Symmetrized product: keeps eps_t Hermitian for lossless media, so power is conserved at any order.

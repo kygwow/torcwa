@@ -189,3 +189,37 @@ def test_normal_vector_on_a_uniform_absorbing_grid_equals_the_film():
     normal = (torch.ones(32, 32), torch.zeros(32, 32))
     a = _r00(_solve(eps, [1, 1], factorization="normal_vector", normal=normal))
     assert torch.max(torch.abs(a - _r00(_solve(4 + 0.8j, [1, 1])))) < 1e-12
+
+
+@pytest.mark.parametrize("bad", [
+    dict(eps=3.0, mu=torch.ones(2, 2, dtype=torch.complex128), factorization="li_y"),  # mu grid too small
+    dict(eps=torch.zeros(16, 16, dtype=torch.complex128)),  # singular eps, fails after the layer is counted
+])
+def test_any_failed_layer_restores_the_simulation(bad):
+    def start():
+        sim = torcwa.rcwa(freq=1 / WAVELENGTH, order=[2, 2], L=[PERIOD, PERIOD], dtype=torch.complex128, device=torch.device("cpu"))
+        sim.add_input_layer(eps=1.0)
+        sim.set_incident_angle(0.3, 0.2)
+        sim.add_layer(5e-8, eps=_disk()[0], factorization="li_xy")
+        return sim
+
+    def lists(sim):
+        return {k: len(v) for k, v in vars(sim).items() if isinstance(v, list)}, sim.layer_N
+
+    sim, fresh = start(), start()
+    before = lists(sim)
+    with pytest.raises(Exception):
+        sim.add_layer(1e-7, **bad)
+    assert lists(sim) == before
+    for s in (sim, fresh):
+        s.add_layer(1e-7, eps=2.0)
+        s.solve_global_smatrix()
+    assert lists(sim) == lists(fresh)
+    assert all(torch.equal(a, b) for a, b in zip(sim.S, fresh.S))
+    assert torch.equal(sim.return_layer(1)[0], fresh.return_layer(1)[0])
+
+
+def test_normals_are_checked_on_uniform_grids_too():
+    eps = torch.full((16, 16), 2.0 + 0j, dtype=torch.complex128)
+    with pytest.raises(ValueError, match="unit length"):
+        _solve(eps, [1, 1], factorization="normal_vector", normal=(torch.zeros(16, 16), torch.zeros(16, 16)))
