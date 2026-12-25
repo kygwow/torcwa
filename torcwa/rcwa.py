@@ -162,7 +162,7 @@ class rcwa:
 
         self._kvectors()
 
-    def add_layer(self,thickness,eps=1.,mu=1.,factorization='laurent'):
+    def add_layer(self,thickness,eps=1.,mu=1.,factorization='laurent',normal=None):
         '''
             Add internal layer
 
@@ -170,36 +170,57 @@ class rcwa:
             - thickness: layer thickness (unit: length)
             - eps: relative permittivity
             - mu: relative permeability
-            - factorization: 'laurent' (default, upstream behavior), 'li_x' or 'li_y'
+            - factorization: 'laurent' (default, upstream behavior), 'li_x', 'li_y', 'li_xy' or 'normal_vector'
                 (kygwow patch) Li's inverse rule for the tangential E component normal to the walls
                 of a 1-D grating: 'li_x' for eps varying along x only (lines along y), 'li_y' for eps
                 varying along y only. The block of Q acting on that component uses inv([[1/eps]]);
                 the other component and the E_z term keep Laurent's rule. Homogeneous layers are
-                unaffected. 2-D patterns need the normal-vector method and are rejected.
+                unaffected. 'li_x' and 'li_y' reject 2-D patterns.
+                2-D patterns (kygwow patch):
+                'li_xy' is Li's 1997 rule for walls parallel to x or y (rectangles, coated rectangles):
+                inverse rule across the walls, then Laurent's rule along them, for E_x and E_y each.
+                'normal_vector' applies the inverse rule to the E component along a given in-plane
+                unit normal field, for curved or slanted walls of lossless layers (real, positive eps);
+                it needs ``normal``.
+            - normal: (N_x, N_y) real grids shaped like eps, used only by 'normal_vector'. Unit length
+                at every sample (any direction away from the walls); the sign does not matter.
+                Not used when eps is a scalar.
         '''
 
-        if factorization not in ('laurent','li_x','li_y'):
-            raise ValueError(f"factorization must be 'laurent', 'li_x' or 'li_y', got {factorization!r}")
+        if factorization not in ('laurent','li_x','li_y','li_xy','normal_vector'):
+            raise ValueError("factorization must be 'laurent', 'li_x', 'li_y', 'li_xy' or 'normal_vector', "
+                             f"got {factorization!r}")
+        if (normal is not None) != (factorization == 'normal_vector'):
+            raise ValueError("factorization='normal_vector' needs normal=(N_x, N_y); other rules take no normal")
 
         is_eps_homogenous = (type(eps) == float) or (type(eps) == complex) or (eps.dim() == 0) or ((eps.dim() == 1) and eps.shape[0] == 1)
         is_mu_homogenous = (type(mu) == float) or (type(mu) == complex) or (mu.dim() == 0) or ((mu.dim() == 1) and mu.shape[0] == 1)
         
-        self.eps_conv.append(eps*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_eps_homogenous else self._material_conv(eps))
-        self.mu_conv.append(mu*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_mu_homogenous else self._material_conv(mu))
+        # A layer that fails for any reason must leave no trace in the per-layer lists (kygwow patch).
+        lengths = {name: len(value) for name, value in vars(self).items() if isinstance(value,list)}
+        layer_N = self.layer_N
+        try:
+            self.eps_conv.append(eps*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_eps_homogenous else self._material_conv(eps))
+            self.mu_conv.append(mu*torch.eye(self.order_N,dtype=self._dtype,device=self._device) if is_mu_homogenous else self._material_conv(mu))
 
-        eps_li = None
-        if factorization != 'laurent' and not is_eps_homogenous:
-            eps_li = self._li_inverse_conv(eps,factorization)
+            eps_t = None
+            if factorization != 'laurent' and not is_eps_homogenous:
+                eps_t = self._tangential_eps(eps,factorization,normal)
 
-        self.layer_N += 1
-        self.thickness.append(thickness)
+            self.layer_N += 1
+            self.thickness.append(thickness)
 
-        if is_eps_homogenous and is_mu_homogenous:
-            self._eigen_decomposition_homogenous(eps,mu)
-        else:
-            self._eigen_decomposition(eps_li,factorization)
+            if is_eps_homogenous and is_mu_homogenous:
+                self._eigen_decomposition_homogenous(eps,mu)
+            else:
+                self._eigen_decomposition(eps_t)
 
-        self._solve_layer_smatrix()
+            self._solve_layer_smatrix()
+        except Exception:
+            for name, length in lengths.items():
+                del getattr(self,name)[length:]
+            self.layer_N = layer_N
+            raise
 
     # Solve simulation
     def solve_global_smatrix(self):
@@ -1254,8 +1275,55 @@ class rcwa:
             invariant = torch.allclose(eps, eps[:1, :].expand_as(eps))
         if not invariant:
             raise ValueError(f"factorization={factorization!r} needs eps varying along "
-                             f"{'x' if factorization == 'li_x' else 'y'} only; 2-D patterns need the normal-vector method")
+                             f"{'x' if factorization == 'li_x' else 'y'} only; use 'li_xy' or 'normal_vector' for 2-D patterns")
         return torch.linalg.inv(self._material_conv(1.0/eps))
+
+    def _tangential_eps(self,eps,factorization,normal):
+        # kygwow patch: blocks (xx, xy, yx, yy) of D_t = eps_t E_t for the in-plane field; None = zero block
+        laurent = self.eps_conv[-1]
+        if factorization == 'li_x':
+            return self._li_inverse_conv(eps,factorization), None, None, laurent
+        if factorization == 'li_y':
+            return laurent, None, None, self._li_inverse_conv(eps,factorization)
+        if eps.dim() != 2:
+            raise ValueError('Li factorization needs a 2-D eps grid [nx, ny]')
+        if factorization == 'li_xy':
+            return self._li_crossed_conv(eps,0), None, None, self._li_crossed_conv(eps,1)
+        nx, ny = (torch.as_tensor(n,device=self._device) for n in normal)
+        if nx.is_complex() or ny.is_complex():
+            raise ValueError('normal components must be real')
+        nx, ny = (n.to(torch.real(eps).dtype) for n in (nx,ny))
+        if nx.shape != eps.shape or ny.shape != eps.shape:
+            raise ValueError('normal components must have the shape of eps')
+        if not bool(torch.all(torch.abs(nx**2+ny**2-1) < 1e-3)):
+            raise ValueError('normal must have unit length at every grid sample (any direction away from the walls)')
+        if bool(torch.all(eps == eps[0,0])):
+            return laurent, None, None, laurent
+        # The symmetrized product below keeps lossless power but can create power in an absorbing or metallic layer.
+        if (eps.is_complex() and bool(torch.any(torch.imag(eps) != 0))) or bool(torch.any(torch.real(eps) <= 0)):
+            raise ValueError("factorization='normal_vector' supports lossless layers only (real, positive eps); "
+                             "use 'li_xy' or 'laurent' for absorbing or metallic layers")
+        delta = laurent - torch.linalg.inv(self._material_conv(1.0/eps))
+        pxx, pxy, pyy = (self._material_conv((a*b).to(self._dtype)) for a,b in ((nx,nx),(nx,ny),(ny,ny)))
+        # Symmetrized product: keeps eps_t Hermitian for lossless media, so power is conserved at any order.
+        sym = lambda m: (torch.matmul(delta,m) + torch.matmul(m,delta))/2
+        cross = -sym(pxy)
+        return laurent - sym(pxx), cross, cross, laurent - sym(pyy)
+
+    def _li_crossed_conv(self,eps,axis):
+        # kygwow patch: Li (1997) for the E component along ``axis``: invert Toeplitz(1/eps) in the orders of
+        # that axis on every grid line, then take the Fourier coefficients of the result along the other axis.
+        # Returned in the (order_x, order_y) index order of _material_conv.
+        inv_eps = 1.0/eps if axis == 0 else (1.0/eps).transpose(0,1)
+        oa, ob = (self.order_x, self.order_y) if axis == 0 else (self.order_y, self.order_x)
+        oa, ob = oa.to(torch.int64), ob.to(torch.int64)
+        n_a, n_b = inv_eps.shape
+        coeff = torch.fft.fft(inv_eps,dim=0)/n_a
+        lines = torch.linalg.inv(coeff[oa[:,None]-oa[None,:]].permute(2,0,1))      # [line, a, a']
+        lines = torch.fft.fft(lines,dim=0)/n_b
+        conv = lines[ob[:,None]-ob[None,:]]                                        # [b, b', a, a']
+        conv = conv.permute(2,0,3,1) if axis == 0 else conv.permute(0,2,1,3)       # [x, y, x', y']
+        return conv.reshape(self.order_N,self.order_N)
 
     def _eigen_decomposition_homogenous(self,eps,mu):
         # H to E transformation matirx
@@ -1275,18 +1343,18 @@ class rcwa:
         self.kz_norm.append(kz_norm) 
         self.E_eigvec.append(E_eigvec)
 
-    def _eigen_decomposition(self,eps_li=None,factorization='laurent'):
+    def _eigen_decomposition(self,eps_t=None):
         # H to E transformation matirx
         P_tmp = torch.matmul(torch.vstack((self.Kx_norm,self.Ky_norm)), torch.linalg.inv(self.eps_conv[-1]))
         self.P.append(torch.hstack((torch.vstack((torch.zeros_like(self.mu_conv[-1]),-self.mu_conv[-1])),
             torch.vstack((self.mu_conv[-1],torch.zeros_like(self.mu_conv[-1]))))) + torch.matmul(P_tmp, torch.hstack((self.Ky_norm,-self.Kx_norm))))
-        # E to H transformation matrix; columns act on (E_x, E_y). kygwow patch: Li's rule on the
-        # component normal to the walls (E_x column for 'li_x', E_y column for 'li_y').
-        eps_x = eps_li if (eps_li is not None and factorization == 'li_x') else self.eps_conv[-1]
-        eps_y = eps_li if (eps_li is not None and factorization == 'li_y') else self.eps_conv[-1]
+        # E to H transformation matrix; columns act on (E_x, E_y). kygwow patch: eps_t holds the in-plane
+        # permittivity blocks of the chosen factorization (Laurent when None).
+        exx, exy, eyx, eyy = eps_t if eps_t is not None else (self.eps_conv[-1], None, None, self.eps_conv[-1])
+        exy = torch.zeros_like(exx) if exy is None else exy
+        eyx = torch.zeros_like(exx) if eyx is None else -eyx
         Q_tmp = torch.matmul(torch.vstack((self.Kx_norm,self.Ky_norm)), torch.linalg.inv(self.mu_conv[-1]))
-        self.Q.append(torch.hstack((torch.vstack((torch.zeros_like(eps_x),eps_x)),
-            torch.vstack((-eps_y,torch.zeros_like(eps_y))))) + torch.matmul(Q_tmp, torch.hstack((-self.Ky_norm,self.Kx_norm))))
+        self.Q.append(torch.hstack((torch.vstack((eyx,exx)), torch.vstack((-eyy,exy)))) + torch.matmul(Q_tmp, torch.hstack((-self.Ky_norm,self.Kx_norm))))
         
         # Eigen-decomposition
         if self.stable_eig_grad is True:
